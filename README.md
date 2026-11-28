@@ -40,13 +40,13 @@ Sicherheit:
 
 ## Einrichtung
 
-Voraussetzungen: Python ≥ 3.11, Tailscale mit aktiviertem HTTPS und Funnel, ein
+Voraussetzungen: Python ≥ 3.11, [uv](https://docs.astral.sh/uv/), Tailscale mit aktiviertem HTTPS und Funnel, ein
 [App-spezifisches Passwort](https://support.apple.com/de-de/102654) für iCloud.
 
 ```bash
 git clone https://github.com/<user>/icloud-mail-mcp.git ~/icloud-mail-mcp
 cd ~/icloud-mail-mcp
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+uv sync --no-dev                         # legt .venv an (mit Tests: uv sync)
 cp .env.example .env && chmod 600 .env   # Werte eintragen, MCP_TOKEN zufällig erzeugen
 ```
 

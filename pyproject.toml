@@ -1,0 +1,40 @@
+[project]
+name = "icloud-mail-mcp"
+version = "1.1.0"
+description = "Remote-MCP-Server für ein iCloud-Postfach (IMAP/SMTP)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "imap-tools==1.16.0",
+    "mcp==2.3.0",
+    "pypdf==7.2.0",
+    "uvicorn==0.54.0",
+]
+
+[dependency-groups]
+dev = [
+    "black>=26.10.1",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
+]
+
+# Anwendung, keine Bibliothek: uv installiert das Projekt nicht selbst.
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.black]
+line-length = 79
+
+[tool.ruff]
+line-length = 79
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "D"]
+ignore = ["D203", "D213"]
