@@ -1,0 +1,17 @@
+[Unit]
+Description=iCloud-Mail-MCP-Server (127.0.0.1:8010, öffentlich nur via Tailscale Funnel /mcp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/icloud-mail-mcp
+EnvironmentFile=%h/icloud-mail-mcp/.env
+ExecStart=%h/icloud-mail-mcp/.venv/bin/python %h/icloud-mail-mcp/server.py
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

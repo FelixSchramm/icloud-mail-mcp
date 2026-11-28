@@ -1,0 +1,13 @@
+# Geheimnisse und lokale Notizen – nie committen
+.env
+.env.*
+!.env.example
+NOTES_local.md
+PLAN.md
+REVIEW_*.md
+*.bak*
+
+# Python
+.venv/
+__pycache__/
+*.pyc
