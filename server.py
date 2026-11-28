@@ -543,8 +543,10 @@ def _uid_move(
         if typ != "OK":
             raise ToolError(f"IMAP MOVE fehlgeschlagen: {dat!r}")
         method = "MOVE"
+        # imaplib legt den Response-Code ohne das Wort COPYUID ab
+        # (nur "uidvalidity alt neu"); für die Regex unten ergänzen.
         info = b" ".join(
-            d
+            b"COPYUID " + d
             for d in mb.client.untagged_responses.pop("COPYUID", [])
             if isinstance(d, bytes)
         )

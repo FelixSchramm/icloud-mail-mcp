@@ -214,11 +214,6 @@ async def test_send_email(client, box, smtp):
     assert "1 Anhang" in text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Bug: imaplib stores COPYUID data without the word 'COPYUID', "
-    "so _uid_move never finds the new uids after MOVE.",
-)
 async def test_move_email(client, box):
     """Moved mails report their new uid in the target folder."""
     box.add("INBOX", make_msg(5))

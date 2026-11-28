@@ -133,6 +133,18 @@ def test_uid_move_falls_back_to_uidplus(box):
     assert cmds == ["UID", "STORE", "EXPUNGE"]
 
 
+def test_uid_move_fallback_reads_copyuid(box, monkeypatch):
+    """The fallback maps old to new uids from the tagged COPY response."""
+    box.client.caps = b"IMAP4rev1 UIDPLUS"
+    monkeypatch.setattr(
+        box.client,
+        "_simple_command",
+        lambda *args: ("OK", [b"[COPYUID 1700000 5:6 105:106] Done"]),
+    )
+    _, new = server._uid_move(box, ["5", "6"], "Archive")
+    assert new == {"5": "105", "6": "106"}
+
+
 def test_uid_move_without_move_or_uidplus_aborts(box):
     """Without MOVE and UIDPLUS nothing is changed, never plain EXPUNGE."""
     box.client.caps = b"IMAP4rev1"
