@@ -1,5 +1,11 @@
 # Test-Suite, uv und PEP 8
 
+> **Status: umgesetzt (2026-11-28).** 127 Tests grün, 1 xfail
+> (`test_move_email`: `_uid_move` findet nach MOVE keine COPYUID-Daten,
+> `neue_uid` fehlt deshalb – offener Bug). ruff, black und pycodestyle
+> (79 Zeichen) ohne Befund. AST von `server.py` ohne Docstrings
+> unverändert.
+
 Datum: 2026-11-28 · Branch: `test-suite-uv-pep8`
 
 ## Ziel
