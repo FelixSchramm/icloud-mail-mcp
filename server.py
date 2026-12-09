@@ -630,7 +630,7 @@ mcp = MCPServer(
     name="icloud-mail",
     title="iCloud Mail",
     instructions=INSTRUCTIONS,
-    version="1.1.0",
+    version="1.2.0",
 )
 
 READ = ToolAnnotations(
@@ -997,6 +997,36 @@ def delete_email(
         "nicht_gefunden": missing,
         "noch_im_ordner": left,
     }
+
+
+@mcp.tool(annotations=WRITE)
+@friendly
+def create_folder(name: str) -> dict[str, Any]:
+    """Legt einen neuen Mail-Ordner auf oberster Ebene an.
+
+    Zum Beispiel 'Immobilien' oder 'Jobs'. Existiert der Ordner schon
+    (Groß-/Kleinschreibung egal), wird nichts geändert und das gemeldet.
+    Keine Unterordner: '/' und '.' sind im Namen nicht erlaubt.
+
+    :param name: Ordnername, 1 bis 64 Zeichen.
+    :return: Ordnername und ob er neu angelegt wurde.
+    """
+    clean = (name or "").strip()
+    if not clean or len(clean) > 64:
+        raise ToolError("Ordnername muss 1 bis 64 Zeichen lang sein.")
+    if any(c in clean for c in "/.\\\"*%") or not clean.isprintable():
+        raise ToolError(
+            "Ordnername darf keine Zeichen / . \\ \" * % enthalten."
+        )
+    with _mailbox(folder="") as mb:
+        for existing, _ in _folder_names(mb):
+            if existing.casefold() == clean.casefold():
+                return {"ordner": existing, "neu_angelegt": False}
+        mb.folder.create(clean)
+        if clean not in [n for n, _ in _folder_names(mb)]:
+            raise ToolError(f"Ordner '{clean}' wurde nicht angelegt.")
+    log.info("create_folder: %s angelegt", clean)
+    return {"ordner": clean, "neu_angelegt": True}
 
 
 @mcp.tool(annotations=MOVE)

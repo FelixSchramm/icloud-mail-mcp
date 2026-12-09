@@ -26,6 +26,7 @@ Claude ── HTTPS 443, Header "X-API-Key: <MCP_TOKEN>"
 | `send_email` | Senden über iCloud-SMTP, Kopie in „Sent Messages“, kleine Base64-Anhänge |
 | `delete_email` | Standard: in den Papierkorb (per `\Trash`-Flag ermittelt). `permanent=True` nur im Papierkorb selbst. Max. 25 uids |
 | `move_email` | Verschieben, z. B. archivieren oder aus dem Papierkorb wiederherstellen. Max. 25 uids |
+| `create_folder` | Neuen Ordner auf oberster Ebene anlegen (z. B. Immobilien, Jobs); existiert er schon, passiert nichts |
 
 Die Lese-Tools markieren nie etwas als gelesen. Schreibende Tools arbeiten ausschließlich mit UID-Befehlen:
 IMAP `MOVE`, falls angeboten, sonst `UID COPY` + `UID STORE +FLAGS (\Deleted)` + `UID EXPUNGE` (UIDPLUS).

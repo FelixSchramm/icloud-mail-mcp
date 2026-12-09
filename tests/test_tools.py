@@ -18,6 +18,7 @@ TOOLS = {
     "send_email",
     "delete_email",
     "move_email",
+    "create_folder",
 }
 
 
@@ -50,7 +51,7 @@ async def tools_by_name(client):
 
 
 async def test_exactly_the_expected_tools(client):
-    """The server exposes exactly seven tools."""
+    """The server exposes exactly eight tools."""
     assert set(await tools_by_name(client)) == TOOLS
 
 
@@ -64,6 +65,7 @@ async def test_exactly_the_expected_tools(client):
         ("send_email", False, False),
         ("delete_email", False, True),
         ("move_email", False, False),
+        ("create_folder", False, False),
     ],
 )
 async def test_annotations(client, name, read_only, destructive):
@@ -249,3 +251,30 @@ async def test_move_reports_missing_uids(client, box):
     )
     assert not is_error
     assert data["nicht_gefunden"] == ["6"]
+
+
+async def test_create_folder(client, box):
+    """A new folder is created and then usable as a move target."""
+    is_error, data = await call(client, "create_folder", {"name": " Jobs "})
+    assert not is_error
+    assert data == {"ordner": "Jobs", "neu_angelegt": True}
+    assert ("Jobs", ()) in box.folders
+
+
+async def test_create_folder_existing(client, box):
+    """An existing folder (any case) is reported, not created twice."""
+    is_error, data = await call(client, "create_folder", {"name": "archive"})
+    assert not is_error
+    assert data == {"ordner": "Archive", "neu_angelegt": False}
+    assert len(box.folders) == 4
+
+
+@pytest.mark.parametrize("name", ["", "a/b", "Jobs.alt", "x" * 65])
+async def test_create_folder_invalid(client, box, name):
+    """Empty, nested or overlong names are refused.
+
+    :param name: Invalid folder name.
+    """
+    is_error, _ = await call(client, "create_folder", {"name": name})
+    assert is_error
+    assert len(box.folders) == 4

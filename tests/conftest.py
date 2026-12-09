@@ -98,6 +98,14 @@ class FakeFolderManager:
             for n, f in self.box.folders
         ]
 
+    def create(self, name):
+        """Create a folder.
+
+        :param name: Folder name.
+        """
+        self.box.folders.append((name, ()))
+        self.box.mails[name] = []
+
     def set(self, name):
         """Select a folder.
 
