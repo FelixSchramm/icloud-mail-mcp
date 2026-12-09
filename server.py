@@ -32,7 +32,12 @@ from imap_tools.utils import encode_folder
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp_types import ToolAnnotations
+from mcp_types import (
+    BlobResourceContents,
+    EmbeddedResource,
+    TextContent,
+    ToolAnnotations,
+)
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
@@ -59,6 +64,8 @@ SMTP_PORT = 587
 SENT_FOLDER = "Sent Messages"
 
 MAX_TEXT = 20_000
+# Größte Datei, die get_attachment_file als Base64 zurückgibt.
+MAX_FILE_BYTES = 20 * 1024 * 1024
 PREVIEW = 300
 
 logging.basicConfig(
@@ -630,7 +637,7 @@ mcp = MCPServer(
     name="icloud-mail",
     title="iCloud Mail",
     instructions=INSTRUCTIONS,
-    version="1.2.0",
+    version="1.3.0",
 )
 
 READ = ToolAnnotations(
@@ -805,6 +812,57 @@ def read_attachment(uid: str, index: int, folder: str = "INBOX") -> str:
                 "Bitte in Apple Mail öffnen."
             )
         return _cut(f"[Anhang: {att.filename}]\n\n{text}", MAX_TEXT)
+
+
+@mcp.tool(annotations=READ)
+@friendly
+def get_attachment_file(
+    uid: str, index: int, folder: str = "INBOX"
+) -> list[TextContent | EmbeddedResource]:
+    """Gibt einen Anhang als Datei zurück (Originalbytes, max. 20 MB).
+
+    Für das Weiterreichen an andere Werkzeuge, z. B. zum Speichern in
+    Dropbox. Zum Lesen des Inhalts read_attachment verwenden.
+    `index` stammt aus get_email.
+
+    :param uid: uid aus list_emails.
+    :param index: Anhang-Index aus get_email.
+    :param folder: Ordner der Mail, Standard INBOX.
+    :return: Kurze Beschreibung und der Anhang als eingebettete Datei.
+    """
+    with _mailbox(folder) as mb:
+        msg = _fetch_one(mb, uid)
+        atts = _attachments(msg)
+        if not 0 <= index < len(atts):
+            raise ToolError(
+                f"Anhang-Index {index} gibt es nicht "
+                f"(Mail hat {len(atts)} Anhänge)."
+            )
+        att = atts[index]
+        payload = att.payload or b""
+        if len(payload) > MAX_FILE_BYTES:
+            raise ToolError(
+                f"Der Anhang '{att.filename}' ist {len(payload)} Bytes groß, "
+                f"mehr als {MAX_FILE_BYTES} Bytes. Bitte in Apple Mail öffnen."
+            )
+        name = att.filename or f"anhang-{index}"
+        mime = att.content_type or "application/octet-stream"
+        log.info("get_attachment_file: %d Bytes, %s", len(payload), mime)
+        return [
+            TextContent(
+                text=(
+                    f"[Anhang: {name}, {mime}, {len(payload)} Bytes, "
+                    f"Mail {uid} in {folder}]"
+                )
+            ),
+            EmbeddedResource(
+                resource=BlobResourceContents(
+                    uri=f"mail://{folder}/{uid}/{index}/{name}",
+                    mime_type=mime,
+                    blob=base64.b64encode(payload).decode("ascii"),
+                )
+            ),
+        ]
 
 
 class Attachment(BaseModel):

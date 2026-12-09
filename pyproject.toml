@@ -1,6 +1,6 @@
 [project]
 name = "icloud-mail-mcp"
-version = "1.2.0"
+version = "1.3.0"
 description = "Remote-MCP-Server für ein iCloud-Postfach (IMAP/SMTP)"
 readme = "README.md"
 license = "MIT"

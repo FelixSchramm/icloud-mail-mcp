@@ -34,6 +34,7 @@ async def call(client, name, args):
         ("list_emails", {}),
         ("get_email", {"uid": "1"}),
         ("read_attachment", {"uid": "1", "index": 0}),
+        ("get_attachment_file", {"uid": "1", "index": 0}),
     ],
 )
 async def test_reading_never_marks_seen(client, box, tool, args):

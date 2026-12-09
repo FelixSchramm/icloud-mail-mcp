@@ -15,6 +15,7 @@ TOOLS = {
     "list_emails",
     "get_email",
     "read_attachment",
+    "get_attachment_file",
     "send_email",
     "delete_email",
     "move_email",
@@ -51,7 +52,7 @@ async def tools_by_name(client):
 
 
 async def test_exactly_the_expected_tools(client):
-    """The server exposes exactly eight tools."""
+    """The server exposes exactly the expected tools."""
     assert set(await tools_by_name(client)) == TOOLS
 
 
@@ -62,6 +63,7 @@ async def test_exactly_the_expected_tools(client):
         ("list_emails", True, False),
         ("get_email", True, False),
         ("read_attachment", True, False),
+        ("get_attachment_file", True, False),
         ("send_email", False, False),
         ("delete_email", False, True),
         ("move_email", False, False),
@@ -179,6 +181,38 @@ async def test_read_attachment(client, box):
     )
     assert not is_error
     assert text == "[Anhang: n.txt]\n\nNotiz"
+
+
+async def test_get_attachment_file(client, box):
+    """The attachment comes back as an embedded file with its exact bytes."""
+    pdf = b"%PDF-1.4 binary \x00\xff"
+    box.add(
+        "INBOX",
+        make_msg(3, attachments=[("k.pdf", pdf, "application/pdf")]),
+    )
+    result = await client.call_tool(
+        "get_attachment_file", {"uid": "3", "index": 0}
+    )
+    assert not result.is_error
+    text, res = result.content
+    assert "k.pdf" in text.text
+    assert res.type == "resource"
+    assert res.resource.mime_type == "application/pdf"
+    assert base64.b64decode(res.resource.blob) == pdf
+
+
+async def test_get_attachment_file_too_large(client, box, monkeypatch):
+    """Files above the limit are refused with a clear message."""
+    monkeypatch.setattr(server, "MAX_FILE_BYTES", 3)
+    box.add(
+        "INBOX",
+        make_msg(3, attachments=[("k.pdf", b"1234", "application/pdf")]),
+    )
+    is_error, text = await call(
+        client, "get_attachment_file", {"uid": "3", "index": 0}
+    )
+    assert is_error
+    assert "mehr als 3 Bytes" in text
 
 
 async def test_read_attachment_bad_index(client, box):

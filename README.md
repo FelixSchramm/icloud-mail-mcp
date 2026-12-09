@@ -23,6 +23,7 @@ Claude ── HTTPS 443, Header "X-API-Key: <MCP_TOKEN>"
 | `list_emails` | Suche (Tage, ungelesen, unbeantwortet, Absender, Betreff), neueste zuerst |
 | `get_email` | Mail komplett lesen (Text max. 20.000 Zeichen) |
 | `read_attachment` | Anhang als Text (PDF, TXT, CSV, HTML, JSON …) |
+| `get_attachment_file` | Anhang als Datei (Originalbytes, max. 20 MB), z. B. zum Weiterreichen an den Dropbox-Connector |
 | `send_email` | Senden über iCloud-SMTP, Kopie in „Sent Messages“, kleine Base64-Anhänge |
 | `delete_email` | Standard: in den Papierkorb (per `\Trash`-Flag ermittelt). `permanent=True` nur im Papierkorb selbst. Max. 25 uids |
 | `move_email` | Verschieben, z. B. archivieren oder aus dem Papierkorb wiederherstellen. Max. 25 uids |
