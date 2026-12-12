@@ -5,7 +5,9 @@ is imported, because the server reads its configuration at import time.
 """
 
 import os
+from email import policy
 from email.message import EmailMessage
+from email.parser import BytesParser
 
 import pytest
 
@@ -119,6 +121,8 @@ class FakeFolderManager:
 class FakeClient:
     """Minimal ``imaplib`` stand-in for MOVE, STORE, EXPUNGE and SEARCH.
 
+    STORE changes the flags of the fake mails, so tests can see them.
+
     :param box: Owning fake mailbox.
     """
 
@@ -159,6 +163,16 @@ class FakeClient:
             wanted = args[1].split(",")
             hits = [m.uid for m in mails if m.uid in wanted]
             return "OK", [" ".join(hits).encode()]
+        if cmd == "STORE":
+            uids = args[0].split(",")
+            flags = set(args[2].strip("()").split())
+            for m in mails:
+                if m.uid in uids:
+                    if args[1].startswith("+"):
+                        m.flags = tuple(set(m.flags) | flags)
+                    else:
+                        m.flags = tuple(set(m.flags) - flags)
+            return "OK", [b""]
         if cmd in ("MOVE", "EXPUNGE"):
             uids = args[0].split(",")
             target = args[1] if cmd == "MOVE" else None
@@ -185,6 +199,7 @@ class FakeMailBox:
             ("Archive", ("\\Archive",)),
             ("Deleted Messages", ("\\Trash",)),
             ("Sent Messages", ("\\Sent",)),
+            ("Drafts", ()),
         ]
         self.mails = {n: [] for n, _ in self.folders}
         self.current = "INBOX"
@@ -192,6 +207,8 @@ class FakeMailBox:
         self.client = FakeClient(self)
         self.appended = []
         self.fetch_kwargs = []
+        self.next_uid = 1000
+        self.fail_append_to = None
 
     def __enter__(self):
         """Support ``with``."""
@@ -231,13 +248,24 @@ class FakeMailBox:
         return iter(mails)
 
     def append(self, data, folder, **kwargs):
-        """Record an APPEND.
+        """Record an APPEND and store the message in the folder.
 
         :param data: Raw message bytes.
         :param folder: Target folder.
         :param kwargs: Flags and date.
+        :return: imaplib-style ``(typ, data)`` with APPENDUID.
         """
+        if self.fail_append_to == folder:
+            raise RuntimeError("APPEND failed")
+        if folder not in self.mails:
+            # iCloud answers NO [TRYCREATE]; imap_tools raises.
+            raise RuntimeError(f"NO [TRYCREATE] {folder}")
         self.appended.append((folder, data, kwargs))
+        self.next_uid += 1
+        msg = MailMessage.from_bytes(data)
+        flags = kwargs.get("flag_set") or ()
+        self.mails[folder].append(FakeMsg(msg, self.next_uid, flags))
+        return "OK", [f"[APPENDUID 1 {self.next_uid}] Done".encode()]
 
 
 @pytest.fixture
@@ -263,35 +291,87 @@ def box(monkeypatch):
     return fake
 
 
+class FakeSMTP:
+    """Stand-in for ``smtplib.SMTP`` that records sent mails.
+
+    Each recorded mail is the parsed wire data with two extra attributes:
+    ``rcpts`` (envelope recipients) and ``raw`` (bytes as transmitted).
+    Class attributes let tests make single steps fail.
+    """
+
+    sent: list = []
+    fail_on: str | None = None
+    error: Exception | None = None
+    quit_error: Exception | None = None
+
+    def __init__(self, *args, **kwargs):
+        """Pretend to connect; may fail on ``connect``."""
+        self._step("connect")
+
+    def _step(self, name):
+        """Raise the configured error at the configured step.
+
+        :param name: Step name.
+        """
+        if type(self).fail_on == name:
+            raise type(self).error
+
+    def starttls(self, **kwargs):
+        """Pretend to start TLS; may fail on ``starttls``."""
+        self._step("starttls")
+
+    def login(self, user, password):
+        """Pretend to log in; may fail on ``login``.
+
+        :param user: User name.
+        :param password: Password.
+        """
+        self._step("login")
+
+    def sendmail(self, from_addr, to_addrs, msg):
+        """Record the mail; may fail on ``sendmail``.
+
+        :param from_addr: Envelope sender.
+        :param to_addrs: Envelope recipients.
+        :param msg: Raw message bytes.
+        :return: Refused recipients (none).
+        """
+        self._step("sendmail")
+        parsed = BytesParser(policy=policy.default).parsebytes(msg)
+        parsed.rcpts = list(to_addrs)
+        parsed.raw = msg
+        type(self).sent.append(parsed)
+        return {}
+
+    def quit(self):
+        """Close the session; may raise ``quit_error``."""
+        if type(self).quit_error is not None:
+            raise type(self).quit_error
+
+    def close(self):
+        """Close the socket."""
+
+
 @pytest.fixture
 def smtp(monkeypatch):
     """Capture outgoing mails instead of sending them.
 
     :param monkeypatch: pytest fixture.
-    :return: List that receives every sent ``EmailMessage``.
+    :return: List that receives every sent mail (see :class:`FakeSMTP`);
+        its ``fake`` attribute is the SMTP class, to configure failures.
     """
-    sent = []
 
-    class FakeSMTP:
-        def __init__(self, *args, **kwargs):
-            pass
+    class Sent(list):
+        pass
 
-        def __enter__(self):
-            return self
+    sent = Sent()
 
-        def __exit__(self, *exc):
-            return False
+    class Configured(FakeSMTP):
+        pass
 
-        def starttls(self, **kwargs):
-            pass
-
-        def login(self, user, password):
-            pass
-
-        def send_message(self, msg):
-            sent.append(msg)
-
-    monkeypatch.setattr(server.smtplib, "SMTP", FakeSMTP)
+    Configured.sent = sent
+    monkeypatch.setattr(server.smtplib, "SMTP", Configured)
+    sent.fake = Configured
     return sent
 
 
