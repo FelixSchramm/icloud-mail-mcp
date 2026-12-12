@@ -1,7 +1,8 @@
 # Entwürfe und geplanter Versand
 
-> **Status: umgesetzt (2026-12-12).** Issues #1 und #2. Alle Tests grün,
-> ruff, black und pycodestyle (79 Zeichen) ohne Befund.
+> **Status: umgesetzt (2026-12-12).** Issues #1 und #2, PR #3 mit
+> eingearbeitetem Review. 229 Tests grün, ruff, black und pycodestyle
+> (79 Zeichen) ohne Befund.
 
 Datum: 2026-12-12 · Branch: `feature/entwurf-und-geplanter-versand`
 
@@ -59,3 +60,34 @@ journalctl --user -u icloud-mail-mcp -n 20   # "Planer gestartet"
 
 In Claude `schedule_email` wie `send_email` auf „Freigabe vor jeder
 Nutzung“ stellen.
+
+## Review (PR #3) und Nacharbeiten
+
+Ein unabhängiges Review fand vor dem Merge folgende Punkte, alle umgesetzt:
+
+1. **Doppelversand möglich** bei Verbindungsabbruch nach DATA oder Fehler bei
+   QUIT. Jetzt: nur sichere Fehler (Verbindung, STARTTLS, Login,
+   `SMTPSenderRefused`, `SMTPRecipientsRefused`, `SMTPDataError`) werden
+   wiederholt; alles andere ist `DeliveryUncertain` und bleibt markiert
+   liegen. QUIT-Fehler werden ignoriert. `send_email` meldet „Versand
+   unklar“.
+2. **`\Deleted`-Mails** wurden noch gesendet. Jetzt übersprungen und nicht
+   gelistet.
+3. und 9. **Jede Mail in „Geplant“ wurde gesendet.** Jetzt HMAC-Signatur aus
+   `schedule_email` plus Absender = eigenes Konto; `move_email` nach
+   „Geplant“ gesperrt; `cancel_scheduled` legt eine bereinigte Kopie mit
+   `\Draft` an.
+4. **Ordnername** wird überall ohne Groß-/Kleinschreibung gesucht.
+5. Planer wird beim Stoppen des Dienstes beendet (`stop.set()`, `join`).
+6. Hinweis-Mail in INBOX bei Aufgeben, unklarem Versand, fehlender
+   Signatur und Überfälligkeit; scheitert das erneute Ablegen, wird das
+   Original wieder freigegeben.
+7. `schedule_email` ohne Planer-Sperre.
+8. Zeit: Uhrzeit Pflicht, Zeiten in der Sommerzeit-Lücke abgelehnt,
+   Anzeige zusätzlich in der angegebenen Zeitzone, mehr als 24 h
+   überfällige Mails werden angehalten.
+10. Sperrdatei gegen zwei Planer, Login-Backoff 5 bis 30 Minuten.
+11. Tests für alle Punkte; Fake-SMTP über `sendmail`, Fake-APPEND in
+    fehlende Ordner schlägt fehl wie bei iCloud.
+12. Altfehler behoben: Zeilen mit „From “ wurden zu „>From “ (jetzt
+    `sendmail` mit `email.policy.SMTP`); `uv.lock` auf 1.4.0.

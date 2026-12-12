@@ -4,9 +4,10 @@ No test talks to iCloud. Environment variables are set before ``server``
 is imported, because the server reads its configuration at import time.
 """
 
-import copy
 import os
+from email import policy
 from email.message import EmailMessage
+from email.parser import BytesParser
 
 import pytest
 
@@ -207,6 +208,7 @@ class FakeMailBox:
         self.appended = []
         self.fetch_kwargs = []
         self.next_uid = 1000
+        self.fail_append_to = None
 
     def __enter__(self):
         """Support ``with``."""
@@ -253,12 +255,16 @@ class FakeMailBox:
         :param kwargs: Flags and date.
         :return: imaplib-style ``(typ, data)`` with APPENDUID.
         """
+        if self.fail_append_to == folder:
+            raise RuntimeError("APPEND failed")
+        if folder not in self.mails:
+            # iCloud answers NO [TRYCREATE]; imap_tools raises.
+            raise RuntimeError(f"NO [TRYCREATE] {folder}")
         self.appended.append((folder, data, kwargs))
         self.next_uid += 1
-        if folder in self.mails:
-            msg = MailMessage.from_bytes(data)
-            flags = kwargs.get("flag_set") or ()
-            self.mails[folder].append(FakeMsg(msg, self.next_uid, flags))
+        msg = MailMessage.from_bytes(data)
+        flags = kwargs.get("flag_set") or ()
+        self.mails[folder].append(FakeMsg(msg, self.next_uid, flags))
         return "OK", [f"[APPENDUID 1 {self.next_uid}] Done".encode()]
 
 
@@ -285,36 +291,87 @@ def box(monkeypatch):
     return fake
 
 
+class FakeSMTP:
+    """Stand-in for ``smtplib.SMTP`` that records sent mails.
+
+    Each recorded mail is the parsed wire data with two extra attributes:
+    ``rcpts`` (envelope recipients) and ``raw`` (bytes as transmitted).
+    Class attributes let tests make single steps fail.
+    """
+
+    sent: list = []
+    fail_on: str | None = None
+    error: Exception | None = None
+    quit_error: Exception | None = None
+
+    def __init__(self, *args, **kwargs):
+        """Pretend to connect; may fail on ``connect``."""
+        self._step("connect")
+
+    def _step(self, name):
+        """Raise the configured error at the configured step.
+
+        :param name: Step name.
+        """
+        if type(self).fail_on == name:
+            raise type(self).error
+
+    def starttls(self, **kwargs):
+        """Pretend to start TLS; may fail on ``starttls``."""
+        self._step("starttls")
+
+    def login(self, user, password):
+        """Pretend to log in; may fail on ``login``.
+
+        :param user: User name.
+        :param password: Password.
+        """
+        self._step("login")
+
+    def sendmail(self, from_addr, to_addrs, msg):
+        """Record the mail; may fail on ``sendmail``.
+
+        :param from_addr: Envelope sender.
+        :param to_addrs: Envelope recipients.
+        :param msg: Raw message bytes.
+        :return: Refused recipients (none).
+        """
+        self._step("sendmail")
+        parsed = BytesParser(policy=policy.default).parsebytes(msg)
+        parsed.rcpts = list(to_addrs)
+        parsed.raw = msg
+        type(self).sent.append(parsed)
+        return {}
+
+    def quit(self):
+        """Close the session; may raise ``quit_error``."""
+        if type(self).quit_error is not None:
+            raise type(self).quit_error
+
+    def close(self):
+        """Close the socket."""
+
+
 @pytest.fixture
 def smtp(monkeypatch):
     """Capture outgoing mails instead of sending them.
 
     :param monkeypatch: pytest fixture.
-    :return: List that receives every sent ``EmailMessage``.
+    :return: List that receives every sent mail (see :class:`FakeSMTP`);
+        its ``fake`` attribute is the SMTP class, to configure failures.
     """
-    sent = []
 
-    class FakeSMTP:
-        def __init__(self, *args, **kwargs):
-            pass
+    class Sent(list):
+        pass
 
-        def __enter__(self):
-            return self
+    sent = Sent()
 
-        def __exit__(self, *exc):
-            return False
+    class Configured(FakeSMTP):
+        pass
 
-        def starttls(self, **kwargs):
-            pass
-
-        def login(self, user, password):
-            pass
-
-        def send_message(self, msg):
-            # Snapshot: the server changes the message after sending.
-            sent.append(copy.deepcopy(msg))
-
-    monkeypatch.setattr(server.smtplib, "SMTP", FakeSMTP)
+    Configured.sent = sent
+    monkeypatch.setattr(server.smtplib, "SMTP", Configured)
+    sent.fake = Configured
     return sent
 
 
