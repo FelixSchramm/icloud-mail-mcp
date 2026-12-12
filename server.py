@@ -22,9 +22,13 @@ import re
 import smtplib
 import ssl
 import sys
+import threading
+from email import policy as email_policy
 from email.message import EmailMessage
+from email.parser import BytesParser
 from email.utils import formataddr, formatdate, getaddresses, make_msgid
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import uvicorn
 from imap_tools import AND, MailBox, MailboxLoginError
@@ -62,6 +66,19 @@ IMAP_HOST = "imap.mail.me.com"
 SMTP_HOST = "smtp.mail.me.com"
 SMTP_PORT = 587
 SENT_FOLDER = "Sent Messages"
+# Entwürfe: SPECIAL-USE \Drafts, sonst dieser Name (iCloud meldet kein Flag).
+DRAFTS_FALLBACK = "Drafts"
+# Ordner für geplante Mails; der Server verschickt sie selbst.
+SCHEDULE_FOLDER = os.environ.get("SCHEDULE_FOLDER", "").strip() or "Geplant"
+# Zeitzone für Zeitangaben ohne Offset und für Anzeigen.
+LOCAL_TZ_NAME = os.environ.get("TIMEZONE", "").strip() or "Europe/Berlin"
+MAX_SCHEDULE_DAYS = 90
+MAX_SEND_ATTEMPTS = 5
+RETRY_MINUTES = 10
+SCHEDULER_INTERVAL = 60
+H_SCHEDULED = "X-Scheduled-At"
+H_ATTEMPTS = "X-Schedule-Attempts"
+H_RETRY = "X-Schedule-Retry-At"
 
 MAX_TEXT = 20_000
 # Größte Datei, die get_attachment_file als Base64 zurückgibt.
@@ -82,6 +99,10 @@ INSTRUCTIONS = (
     "Vor send_email Empfänger (To/Cc/Bcc), Betreff, Text und Anhänge "
     "zur Bestätigung "
     "zeigen und erst nach ausdrücklicher Zustimmung senden. "
+    "Soll eine Mail nur vorbereitet und nicht gesendet werden, "
+    "create_draft nutzen. "
+    "Vor schedule_email genauso bestätigen lassen und dabei Datum, "
+    "Uhrzeit und Zeitzone des Versands ausdrücklich nennen. "
     "Lesen markiert Mails nicht als gelesen. Zusammenfassungen selbst aus "
     "list_emails/get_email erstellen. "
     "Vor delete_email und move_email Absender, Betreff und Datum aller "
@@ -117,7 +138,8 @@ def _require_icloud() -> None:
 def _doc(fn):
     """Setzt OWNER_NAME in die Tool-Beschreibung ein.
 
-    Ersetzt die Platzhalter {CONFIRM_SEND} und {CONFIRM_MAIL}.
+    Ersetzt die Platzhalter {CONFIRM_SEND}, {CONFIRM_MAIL} und
+    {CONFIRM_SCHEDULED}.
 
     :param fn: Tool-Funktion mit Platzhaltern im Docstring.
     :return: Dieselbe Funktion mit ausgefülltem Docstring.
@@ -130,6 +152,11 @@ def _doc(fn):
         CONFIRM_MAIL=(
             f"VOR DEM AUFRUF Absender, Betreff und Datum der betroffenen "
             f"Mails {OWNER_NAME} zeigen und bestätigen lassen."
+        ),
+        CONFIRM_SCHEDULED=(
+            f"VOR DEM AUFRUF Empfänger, Betreff und Versandzeitpunkt der "
+            f"betroffenen geplanten Mails {OWNER_NAME} zeigen und "
+            f"bestätigen lassen."
         ),
     )
     return fn
@@ -629,6 +656,436 @@ def _still_there(mb: MailBox, uids: list[str]) -> list[str]:
     return [u for u in uids if u in present]
 
 
+# --- Nachrichten bauen, senden, ablegen -------------------------------------
+
+
+class Built(NamedTuple):
+    """A composed message and its normalised recipients."""
+
+    msg: EmailMessage
+    to: list[str]
+    cc: list[str]
+    bcc: list[str]
+    files: int
+
+
+def _build_message(
+    to: list[str],
+    subject: str,
+    body: str,
+    cc: list[str] | None = None,
+    bcc: list[str] | None = None,
+    attachments: list[Any] | None = None,
+) -> Built:
+    """Compose a mail as sent by ``send_email``.
+
+    :param to: Recipients.
+    :param subject: Subject line.
+    :param body: Plain text body.
+    :param cc: Recipients in copy.
+    :param bcc: Blind copy recipients (kept as header).
+    :param attachments: Objects with ``filename``, ``content_base64`` and
+        ``content_type``.
+    :return: Message, recipients and number of attachments.
+    :raises ToolError: Without a valid recipient or on invalid Base64.
+    """
+    to_l, cc_l, bcc_l = _addr_list(to), _addr_list(cc), _addr_list(bcc)
+    if not to_l:
+        raise ToolError("Kein gültiger Empfänger in 'to'.")
+
+    files: list[tuple[str, bytes, str]] = []
+    for a in attachments or []:
+        try:
+            data = base64.b64decode(a.content_base64, validate=True)
+        except (binascii.Error, ValueError):
+            raise ToolError(
+                f"Anhang '{a.filename}': ungültiges Base64."
+            ) from None
+        files.append(
+            (_clean_segment(a.filename) or "anhang", data, a.content_type)
+        )
+
+    msg = EmailMessage()
+    msg["From"] = (
+        formataddr((SENDER_NAME, ICLOUD_EMAIL))
+        if SENDER_NAME
+        else ICLOUD_EMAIL
+    )
+    msg["To"] = ", ".join(to_l)
+    if cc_l:
+        msg["Cc"] = ", ".join(cc_l)
+    if bcc_l:
+        msg["Bcc"] = ", ".join(bcc_l)
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=ICLOUD_EMAIL.split("@")[-1] or None)
+    msg.set_content(body)
+    for name, data, ctype in files:
+        maintype, _, subtype = (ctype or "application/octet-stream").partition(
+            "/"
+        )
+        msg.add_attachment(
+            data,
+            maintype=maintype or "application",
+            subtype=subtype or "octet-stream",
+            filename=name,
+        )
+    return Built(msg, to_l, cc_l, bcc_l, len(files))
+
+
+def _append(
+    mb: MailBox, data: bytes, folder: str, flags: list[str]
+) -> str | None:
+    r"""Store a message in a folder via IMAP APPEND.
+
+    :param mb: Logged-in mailbox.
+    :param data: Raw message.
+    :param folder: Target folder.
+    :param flags: IMAP flags such as ``\Seen``.
+    :return: New uid if the server reports APPENDUID, else ``None``.
+    """
+    typ, dat = mb.append(
+        data, folder, dt=dt.datetime.now(dt.timezone.utc), flag_set=flags
+    )
+    info = b" ".join(d for d in dat or [] if isinstance(d, bytes))
+    m = re.search(rb"APPENDUID \d+ (\d+)", info)
+    return m.group(1).decode() if m else None
+
+
+def _deliver(msg: EmailMessage) -> str:
+    """Send via iCloud SMTP and file a copy in Sent Messages.
+
+    Bcc recipients get the mail, but the header is removed from the copy.
+    A failing copy is only logged.
+
+    :param msg: Complete message.
+    :return: Note for the user, empty if the copy was filed.
+    """
+    ctx = ssl.create_default_context()
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=60) as smtp:
+        smtp.starttls(context=ctx)
+        smtp.login(ICLOUD_EMAIL, ICLOUD_APP_PASSWORD)
+        smtp.send_message(msg)  # entfernt Bcc aus dem Header
+    try:
+        del msg["Bcc"]
+        with _mailbox(folder="") as mb:
+            _append(mb, msg.as_bytes(), SENT_FOLDER, ["\\Seen"])
+    except Exception as exc:  # noqa: BLE001
+        log.warning(
+            "Kopie in '%s' fehlgeschlagen: %s", SENT_FOLDER, type(exc).__name__
+        )
+        return (
+            f" Hinweis: Kopie in '{SENT_FOLDER}' "
+            "konnte nicht abgelegt werden."
+        )
+    return ""
+
+
+def _drafts_folder(folders: list[tuple[str, tuple]]) -> str:
+    r"""Find the drafts folder via SPECIAL-USE \Drafts or by name.
+
+    :param folders: Result of :func:`_folder_names`.
+    :return: Folder name as reported by the server.
+    :raises ToolError: If there is no drafts folder.
+    """
+    for name, flags in folders:
+        if any(fl.lower() == "\\drafts" for fl in flags):
+            return name
+    for name, _ in folders:
+        if name.casefold() == DRAFTS_FALLBACK.casefold():
+            return name
+    raise ToolError(
+        f"Kein Entwurfsordner gefunden (weder \\Drafts noch "
+        f"'{DRAFTS_FALLBACK}'). Mit list_folders nachsehen."
+    )
+
+
+def _ensure_folder(mb: MailBox, name: str) -> str:
+    """Return a folder, creating it if it does not exist.
+
+    :param mb: Logged-in mailbox.
+    :param name: Wanted folder name.
+    :return: Folder name as reported by the server.
+    """
+    for existing, _ in _folder_names(mb):
+        if existing.casefold() == name.casefold():
+            return existing
+    mb.folder.create(name)
+    log.info("Ordner %s angelegt", name)
+    return name
+
+
+# --- Zeit und geplanter Versand ---------------------------------------------
+
+
+def _zone(name: str) -> ZoneInfo:
+    """Load a time zone.
+
+    :param name: IANA name such as ``Europe/Berlin``.
+    :return: The zone.
+    :raises ToolError: On an unknown name.
+    """
+    try:
+        return ZoneInfo((name or "").strip())
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ToolError(
+            f"Unbekannte Zeitzone '{name}'. Beispiel: Europe/Berlin."
+        ) from None
+
+
+def _parse_send_at(
+    send_at: str, tz_name: str, now: dt.datetime | None = None
+) -> dt.datetime:
+    """Turn the requested send time into an aware UTC datetime.
+
+    :param send_at: ISO 8601; without offset it counts in ``tz_name``.
+    :param tz_name: IANA time zone for times without offset.
+    :param now: Current time (UTC) for tests.
+    :return: Send time in UTC.
+    :raises ToolError: On a bad format, a past time or a time too far
+        ahead.
+    """
+    try:
+        when = dt.datetime.fromisoformat((send_at or "").strip())
+    except ValueError:
+        raise ToolError(
+            f"send_at '{send_at}' ist kein gültiger Zeitpunkt. "
+            "Beispiel: 2026-12-14T08:00"
+        ) from None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=_zone(tz_name))
+    when = when.astimezone(dt.timezone.utc)
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if when <= now:
+        raise ToolError(
+            f"Der Zeitpunkt {_fmt_local(when)} liegt in der Vergangenheit."
+        )
+    if when > now + dt.timedelta(days=MAX_SCHEDULE_DAYS):
+        raise ToolError(
+            f"Höchstens {MAX_SCHEDULE_DAYS} Tage im Voraus planbar."
+        )
+    return when
+
+
+def _fmt_local(when: dt.datetime) -> str:
+    """Format a time in the configured local time zone.
+
+    :param when: Aware datetime.
+    :return: Text such as ``14.12.2026 08:00 (Europe/Berlin)``.
+    """
+    try:
+        zone = ZoneInfo(LOCAL_TZ_NAME)
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = dt.timezone.utc
+    local = when.astimezone(zone)
+    return f"{local:%d.%m.%Y %H:%M} ({getattr(zone, 'key', 'UTC')})"
+
+
+def _parse_iso(value: Any) -> dt.datetime | None:
+    """Parse a stored ISO timestamp, naive values count as UTC.
+
+    :param value: Header value, a tuple of values or ``None``.
+    :return: Aware datetime or ``None``.
+    """
+    if isinstance(value, (tuple, list)):
+        value = value[0] if value else None
+    if not value:
+        return None
+    try:
+        when = dt.datetime.fromisoformat(str(value).strip())
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt.timezone.utc)
+    return when
+
+
+def _attempts(value: Any) -> int:
+    """Read the attempt counter header.
+
+    :param value: Header value, a tuple of values or ``None``.
+    :return: Number of failed attempts, 0 if missing or invalid.
+    """
+    if isinstance(value, (tuple, list)):
+        value = value[0] if value else None
+    try:
+        return max(0, int(str(value).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _due_time(headers: dict) -> dt.datetime | None:
+    """Return when a scheduled mail may be sent.
+
+    :param headers: ``imap_tools`` headers (lower-case keys).
+    :return: Later of send time and retry time, ``None`` if unscheduled.
+    """
+    when = _parse_iso(headers.get(H_SCHEDULED.lower()))
+    if when is None:
+        return None
+    retry = _parse_iso(headers.get(H_RETRY.lower()))
+    return max(when, retry) if retry else when
+
+
+def _set_header(msg: EmailMessage, name: str, value: str) -> None:
+    """Set a header, replacing all previous values.
+
+    :param msg: Message to change.
+    :param name: Header name.
+    :param value: New value.
+    """
+    del msg[name]
+    msg[name] = value
+
+
+def _outgoing(raw: bytes) -> EmailMessage:
+    """Prepare a stored scheduled mail for sending.
+
+    Removes the scheduling headers and sets the date to now.
+
+    :param raw: Message as stored in the schedule folder.
+    :return: Message ready for SMTP.
+    """
+    out = BytesParser(policy=email_policy.default).parsebytes(raw)
+    for name in (H_SCHEDULED, H_ATTEMPTS, H_RETRY):
+        del out[name]
+    _set_header(out, "Date", formatdate(localtime=True))
+    return out
+
+
+_SCHEDULE_LOCK = threading.Lock()
+
+
+def _send_scheduled(
+    mb: MailBox, uid: str, now: dt.datetime, stats: dict[str, int]
+) -> None:
+    r"""Send one due mail from the schedule folder at most once.
+
+    The mail is flagged (\Flagged) before SMTP. After success it is
+    removed. If the process dies in between, the flag stays and the mail
+    is never sent twice. On an SMTP error the mail is stored again with
+    a higher attempt counter and a retry time; after
+    ``MAX_SEND_ATTEMPTS`` it stays flagged and is not retried.
+
+    :param mb: Mailbox with the schedule folder selected.
+    :param uid: uid of the due mail.
+    :param now: Current time (UTC).
+    :param stats: Counters to update.
+    """
+    typ, dat = mb.client.uid("STORE", uid, "+FLAGS.SILENT", r"(\Flagged)")
+    if typ != "OK":
+        log.warning("Geplante Mail: Markieren fehlgeschlagen, übersprungen")
+        return
+    stored = _fetch_one(mb, uid)
+    raw = stored.obj.as_bytes()
+    try:
+        _deliver(_outgoing(raw))
+    except Exception as exc:  # noqa: BLE001
+        again = BytesParser(policy=email_policy.default).parsebytes(raw)
+        attempts = _attempts(again.get(H_ATTEMPTS)) + 1
+        _set_header(again, H_ATTEMPTS, str(attempts))
+        retry = now + dt.timedelta(minutes=RETRY_MINUTES)
+        _set_header(again, H_RETRY, retry.isoformat())
+        flags = ["\\Seen"]
+        if attempts >= MAX_SEND_ATTEMPTS:
+            flags.append("\\Flagged")
+            stats["aufgegeben"] += 1
+        else:
+            stats["erneut_geplant"] += 1
+        log.warning(
+            "Geplante Mail: Versuch %d fehlgeschlagen (%s)",
+            attempts,
+            type(exc).__name__,
+        )
+        _append(mb, again.as_bytes(), SCHEDULE_FOLDER, flags)
+        _uid_expunge(mb, [uid])
+        return
+    _uid_expunge(mb, [uid])
+    stats["gesendet"] += 1
+    log.info("Geplante Mail gesendet")
+
+
+def _process_due(now: dt.datetime | None = None) -> dict[str, int]:
+    r"""Send all due mails of the schedule folder.
+
+    Flagged mails (\Flagged) are skipped: they are paused by the user, or
+    their state is unclear after a crash.
+
+    :param now: Current time (UTC) for tests.
+    :return: Counters ``gesendet``, ``erneut_geplant``, ``aufgegeben``.
+    """
+    now = now or dt.datetime.now(dt.timezone.utc)
+    stats = {"gesendet": 0, "erneut_geplant": 0, "aufgegeben": 0}
+    with _SCHEDULE_LOCK, _mailbox(folder="") as mb:
+        names = [n for n, _ in _folder_names(mb)]
+        if SCHEDULE_FOLDER not in names:
+            return stats
+        mb.folder.set(SCHEDULE_FOLDER)
+        due = []
+        for msg in mb.fetch(mark_seen=False, headers_only=True, bulk=True):
+            if "\\Flagged" in msg.flags:
+                continue
+            when = _due_time(msg.headers)
+            if when is not None and when <= now:
+                due.append(msg.uid)
+        for uid in due:
+            try:
+                _send_scheduled(mb, uid, now, stats)
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "Geplante Mail: Fehler bei der Verarbeitung (%s)",
+                    type(exc).__name__,
+                )
+    return stats
+
+
+def _scheduler_loop(
+    stop: threading.Event,
+    interval: float = SCHEDULER_INTERVAL,
+    first_delay: float = 10,
+) -> None:
+    """Check the schedule folder until ``stop`` is set.
+
+    :param stop: Event that ends the loop.
+    :param interval: Seconds between two checks.
+    :param first_delay: Seconds before the first check.
+    """
+    delay = first_delay
+    while not stop.wait(delay):
+        delay = interval
+        try:
+            stats = _process_due()
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "Planer: Durchlauf fehlgeschlagen (%s)", type(exc).__name__
+            )
+            continue
+        if any(stats.values()):
+            log.info("Planer: %s", stats)
+
+
+def start_scheduler(
+    interval: float = SCHEDULER_INTERVAL,
+) -> tuple[threading.Thread, threading.Event]:
+    """Start the background thread that sends scheduled mails.
+
+    :param interval: Seconds between two checks.
+    :return: The thread and the event that stops it.
+    """
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=_scheduler_loop,
+        args=(stop, interval),
+        name="scheduler",
+        daemon=True,
+    )
+    thread.start()
+    log.info(
+        "Planer gestartet: Ordner %s, alle %ss", SCHEDULE_FOLDER, interval
+    )
+    return thread, stop
+
+
 # ---------------------------------------------------------------------------
 # MCP-Server
 # ---------------------------------------------------------------------------
@@ -637,7 +1094,7 @@ mcp = MCPServer(
     name="icloud-mail",
     title="iCloud Mail",
     instructions=INSTRUCTIONS,
-    version="1.3.0",
+    version="1.4.0",
 )
 
 READ = ToolAnnotations(
@@ -866,7 +1323,7 @@ def get_attachment_file(
 
 
 class Attachment(BaseModel):
-    """Dateianhang für send_email."""
+    """Dateianhang für send_email, create_draft und schedule_email."""
 
     filename: str = Field(description="Dateiname inkl. Endung")
     content_base64: str = Field(
@@ -903,83 +1360,215 @@ def send_email(
     :return: Bestätigung mit Empfängern und Zahl der Anhänge.
     """
     _require_icloud()
-    to_l, cc_l, bcc_l = _addr_list(to), _addr_list(cc), _addr_list(bcc)
-    if not to_l:
-        raise ToolError("Kein gültiger Empfänger in 'to'.")
-
-    files: list[tuple[str, bytes, str]] = []
-    for a in attachments or []:
-        try:
-            data = base64.b64decode(a.content_base64, validate=True)
-        except (binascii.Error, ValueError):
-            raise ToolError(
-                f"Anhang '{a.filename}': ungültiges Base64."
-            ) from None
-        files.append(
-            (_clean_segment(a.filename) or "anhang", data, a.content_type)
-        )
-
-    msg = EmailMessage()
-    msg["From"] = (
-        formataddr((SENDER_NAME, ICLOUD_EMAIL))
-        if SENDER_NAME
-        else ICLOUD_EMAIL
-    )
-    msg["To"] = ", ".join(to_l)
-    if cc_l:
-        msg["Cc"] = ", ".join(cc_l)
-    if bcc_l:
-        msg["Bcc"] = ", ".join(bcc_l)
-    msg["Subject"] = subject
-    msg["Date"] = formatdate(localtime=True)
-    msg["Message-ID"] = make_msgid(domain=ICLOUD_EMAIL.split("@")[-1] or None)
-    msg.set_content(body)
-    for name, data, ctype in files:
-        maintype, _, subtype = (ctype or "application/octet-stream").partition(
-            "/"
-        )
-        msg.add_attachment(
-            data,
-            maintype=maintype or "application",
-            subtype=subtype or "octet-stream",
-            filename=name,
-        )
-
-    ctx = ssl.create_default_context()
-    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=60) as smtp:
-        smtp.starttls(context=ctx)
-        smtp.login(ICLOUD_EMAIL, ICLOUD_APP_PASSWORD)
-        smtp.send_message(msg)  # entfernt Bcc aus dem Header
+    built = _build_message(to, subject, body, cc, bcc, attachments)
+    note = _deliver(built.msg)
     log.info(
         "send_email: gesendet an %d Empfänger, Betreff-Länge %d",
-        len(to_l) + len(cc_l) + len(bcc_l),
+        len(built.to) + len(built.cc) + len(built.bcc),
         len(subject),
     )
-
-    # Kopie in "Gesendet" (ohne Bcc-Header); Fehler nur loggen.
-    note = ""
-    try:
-        del msg["Bcc"]
-        with _mailbox(folder="") as mb:
-            mb.append(
-                msg.as_bytes(),
-                SENT_FOLDER,
-                dt=dt.datetime.now(dt.timezone.utc),
-                flag_set=["\\Seen"],
-            )
-    except Exception as exc:  # noqa: BLE001
-        log.warning(
-            "Kopie in '%s' fehlgeschlagen: %s", SENT_FOLDER, type(exc).__name__
-        )
-        note = (
-            f" Hinweis: Kopie in '{SENT_FOLDER}' "
-            "konnte nicht abgelegt werden."
-        )
     return (
-        f"Gesendet an {', '.join(to_l + cc_l)}"
-        f"{' (+ Bcc)' if bcc_l else ''} "
-        f"mit {len(files)} Anhang/Anhängen.{note}"
+        f"Gesendet an {', '.join(built.to + built.cc)}"
+        f"{' (+ Bcc)' if built.bcc else ''} "
+        f"mit {built.files} Anhang/Anhängen.{note}"
     )
+
+
+@mcp.tool(annotations=WRITE)
+@friendly
+def create_draft(
+    to: list[str],
+    subject: str,
+    body: str,
+    cc: list[str] | None = None,
+    bcc: list[str] | None = None,
+    attachments: list[Attachment] | None = None,
+) -> dict[str, Any]:
+    """Legt eine Mail als Entwurf im Ordner 'Drafts' ab, ohne sie zu senden.
+
+    Der Entwurf erscheint in Apple Mail unter 'Entwürfe' und kann dort
+    geprüft, ergänzt, gesendet oder mit 'Später senden' terminiert werden.
+    Es wird nichts verschickt, deshalb ist keine Bestätigung nötig.
+    `attachments` wie bei send_email.
+
+    :param to: Empfänger.
+    :param subject: Betreff.
+    :param body: Text der Mail.
+    :param cc: Empfänger in Kopie.
+    :param bcc: Empfänger in Blindkopie.
+    :param attachments: Anhänge als Base64.
+    :return: Ordner, uid, Empfänger, Betreff und Zahl der Anhänge.
+    """
+    _require_icloud()
+    built = _build_message(to, subject, body, cc, bcc, attachments)
+    with _mailbox(folder="") as mb:
+        drafts = _drafts_folder(_folder_names(mb))
+        uid = _append(mb, built.msg.as_bytes(), drafts, ["\\Draft", "\\Seen"])
+    log.info("create_draft: Entwurf in %s abgelegt", drafts)
+    return {
+        "aktion": "als Entwurf gespeichert, nicht gesendet",
+        "ordner": drafts,
+        "uid": uid,
+        "an": built.to,
+        "cc": built.cc,
+        "bcc": built.bcc,
+        "betreff": subject,
+        "anhaenge": built.files,
+    }
+
+
+@mcp.tool(annotations=WRITE)
+@friendly
+@_doc
+def schedule_email(
+    to: list[str],
+    subject: str,
+    body: str,
+    send_at: str,
+    timezone: str = LOCAL_TZ_NAME,
+    cc: list[str] | None = None,
+    bcc: list[str] | None = None,
+    attachments: list[Attachment] | None = None,
+) -> dict[str, Any]:
+    """Plant eine Mail; der Server sendet sie zum angegebenen Zeitpunkt.
+
+    Die Mail liegt bis dahin im Ordner 'Geplant' und ist in Apple Mail
+    sichtbar. Der Server prüft den Ordner jede Minute. Abbrechen mit
+    cancel_scheduled oder in Apple Mail die Mail aus 'Geplant' löschen;
+    eine markierte Mail (Fähnchen) wird nicht gesendet.
+    {CONFIRM_SEND} Datum, Uhrzeit und Zeitzone dabei ausdrücklich nennen.
+    Höchstens 90 Tage im Voraus.
+
+    :param to: Empfänger.
+    :param subject: Betreff.
+    :param body: Text der Mail.
+    :param send_at: Versandzeitpunkt nach ISO 8601, z. B. 2026-12-14T08:00
+        (gilt in `timezone`) oder mit Offset 2026-12-14T08:00+01:00.
+    :param timezone: IANA-Zeitzone für send_at ohne Offset, Standard
+        Europe/Berlin.
+    :param cc: Empfänger in Kopie.
+    :param bcc: Empfänger in Blindkopie.
+    :param attachments: Anhänge als Base64.
+    :return: uid im Ordner 'Geplant', Versandzeitpunkt und Empfänger.
+    """
+    _require_icloud()
+    when = _parse_send_at(send_at, timezone)
+    built = _build_message(to, subject, body, cc, bcc, attachments)
+    built.msg[H_SCHEDULED] = when.isoformat()
+    with _SCHEDULE_LOCK, _mailbox(folder="") as mb:
+        folder = _ensure_folder(mb, SCHEDULE_FOLDER)
+        uid = _append(mb, built.msg.as_bytes(), folder, ["\\Seen"])
+    log.info("schedule_email: Mail für %s geplant", when.isoformat())
+    return {
+        "aktion": "geplant",
+        "ordner": folder,
+        "uid": uid,
+        "versand_um": _fmt_local(when),
+        "versand_utc": when.isoformat(),
+        "an": built.to,
+        "cc": built.cc,
+        "bcc": built.bcc,
+        "betreff": subject,
+        "anhaenge": built.files,
+        "hinweis": (
+            "Abbrechen mit cancel_scheduled oder in Apple Mail aus dem "
+            f"Ordner '{folder}' löschen."
+        ),
+    }
+
+
+@mcp.tool(annotations=READ)
+@friendly
+def list_scheduled() -> list[dict[str, Any]]:
+    """Listet die geplanten Mails im Ordner 'Geplant', früheste zuerst.
+
+    Liefert uid, Versandzeitpunkt, Empfänger, Betreff und Status
+    ('geplant', 'erneuter Versuch' oder 'angehalten' bei markierten
+    Mails). Markiert nichts als gelesen.
+
+    :return: Geplante Mails.
+    """
+    with _mailbox(folder="") as mb:
+        names = [n for n, _ in _folder_names(mb)]
+        if SCHEDULE_FOLDER not in names:
+            return []
+        mb.folder.set(SCHEDULE_FOLDER)
+        out = []
+        for msg in mb.fetch(mark_seen=False, headers_only=True, bulk=True):
+            when = _parse_iso(msg.headers.get(H_SCHEDULED.lower()))
+            due = _due_time(msg.headers)
+            attempts = _attempts(msg.headers.get(H_ATTEMPTS.lower()))
+            if "\\Flagged" in msg.flags:
+                status = (
+                    f"angehalten: {attempts} Fehlversuche, wird nicht "
+                    "mehr gesendet"
+                    if attempts >= MAX_SEND_ATTEMPTS
+                    else "angehalten (markiert), wird nicht gesendet; "
+                    "nach einem Absturz im Ordner 'Gesendet' prüfen"
+                )
+            elif attempts:
+                status = (
+                    f"erneuter Versuch nach {attempts} Fehlversuch(en) "
+                    f"um {_fmt_local(due)}"
+                )
+            else:
+                status = "geplant"
+            out.append(
+                {
+                    "uid": msg.uid,
+                    "versand_um": _fmt_local(when) if when else None,
+                    "versand_utc": when.isoformat() if when else None,
+                    "an": list(msg.to),
+                    "cc": list(msg.cc),
+                    "betreff": msg.subject,
+                    "status": status,
+                }
+            )
+    far = dt.datetime.max.replace(tzinfo=dt.timezone.utc).isoformat()
+    return sorted(out, key=lambda m: m["versand_utc"] or far)
+
+
+@mcp.tool(annotations=MOVE)
+@friendly
+@_doc
+def cancel_scheduled(uids: list[str]) -> dict[str, Any]:
+    """Bricht geplante Mails ab (max. 25 uids pro Aufruf).
+
+    Die Mails werden nicht gelöscht, sondern aus 'Geplant' in den
+    Entwurfsordner verschoben und können dort bearbeitet oder von Hand
+    gesendet werden. uids aus list_scheduled.
+    {CONFIRM_SCHEDULED}
+
+    :param uids: uids aus list_scheduled, höchstens 25.
+    :return: Abgebrochene Mails, neue uids im Entwurfsordner und fehlende
+        uids.
+    """
+    uid_list = _clean_uids(uids)
+    with _SCHEDULE_LOCK, _mailbox(folder="") as mb:
+        folders = _folder_names(mb)
+        src = _check_folder(folders, SCHEDULE_FOLDER)
+        dst = _drafts_folder(folders)
+        mb.folder.set(src)  # Schreibmodus (SELECT)
+        mails, missing = _describe(mb, uid_list)
+        if not mails:
+            raise ToolError(
+                f"Keine der uids {', '.join(missing)} in '{src}' "
+                "gefunden. Nichts geändert."
+            )
+        present = [m["uid"] for m in mails]
+        method, new = _uid_move(mb, present, dst)
+        left = _still_there(mb, present)
+    for m in mails:
+        if m["uid"] in new:
+            m["neue_uid"] = new[m["uid"]]
+    log.info("cancel_scheduled: %d Mail(s)", len(present) - len(left))
+    return {
+        "aktion": f"abgebrochen und nach '{dst}' verschoben",
+        "methode": method,
+        "mails": mails,
+        "nicht_gefunden": missing,
+        "noch_geplant": left,
+    }
 
 
 @mcp.tool(annotations=DELETE)
@@ -1072,9 +1661,9 @@ def create_folder(name: str) -> dict[str, Any]:
     clean = (name or "").strip()
     if not clean or len(clean) > 64:
         raise ToolError("Ordnername muss 1 bis 64 Zeichen lang sein.")
-    if any(c in clean for c in "/.\\\"*%") or not clean.isprintable():
+    if any(c in clean for c in '/.\\"*%') or not clean.isprintable():
         raise ToolError(
-            "Ordnername darf keine Zeichen / . \\ \" * % enthalten."
+            'Ordnername darf keine Zeichen / . \\ " * % enthalten.'
         )
     with _mailbox(folder="") as mb:
         for existing, _ in _folder_names(mb):
@@ -1247,6 +1836,8 @@ if __name__ == "__main__":
             "ICLOUD_APP_PASSWORD ist leer – iCloud-Tools melden einen "
             "Hinweis statt Daten."
         )
+    else:
+        start_scheduler()
     uvicorn.run(
         build_app(),
         host=HOST,

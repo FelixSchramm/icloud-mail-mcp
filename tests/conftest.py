@@ -4,6 +4,7 @@ No test talks to iCloud. Environment variables are set before ``server``
 is imported, because the server reads its configuration at import time.
 """
 
+import copy
 import os
 from email.message import EmailMessage
 
@@ -119,6 +120,8 @@ class FakeFolderManager:
 class FakeClient:
     """Minimal ``imaplib`` stand-in for MOVE, STORE, EXPUNGE and SEARCH.
 
+    STORE changes the flags of the fake mails, so tests can see them.
+
     :param box: Owning fake mailbox.
     """
 
@@ -159,6 +162,16 @@ class FakeClient:
             wanted = args[1].split(",")
             hits = [m.uid for m in mails if m.uid in wanted]
             return "OK", [" ".join(hits).encode()]
+        if cmd == "STORE":
+            uids = args[0].split(",")
+            flags = set(args[2].strip("()").split())
+            for m in mails:
+                if m.uid in uids:
+                    if args[1].startswith("+"):
+                        m.flags = tuple(set(m.flags) | flags)
+                    else:
+                        m.flags = tuple(set(m.flags) - flags)
+            return "OK", [b""]
         if cmd in ("MOVE", "EXPUNGE"):
             uids = args[0].split(",")
             target = args[1] if cmd == "MOVE" else None
@@ -185,6 +198,7 @@ class FakeMailBox:
             ("Archive", ("\\Archive",)),
             ("Deleted Messages", ("\\Trash",)),
             ("Sent Messages", ("\\Sent",)),
+            ("Drafts", ()),
         ]
         self.mails = {n: [] for n, _ in self.folders}
         self.current = "INBOX"
@@ -192,6 +206,7 @@ class FakeMailBox:
         self.client = FakeClient(self)
         self.appended = []
         self.fetch_kwargs = []
+        self.next_uid = 1000
 
     def __enter__(self):
         """Support ``with``."""
@@ -231,13 +246,20 @@ class FakeMailBox:
         return iter(mails)
 
     def append(self, data, folder, **kwargs):
-        """Record an APPEND.
+        """Record an APPEND and store the message in the folder.
 
         :param data: Raw message bytes.
         :param folder: Target folder.
         :param kwargs: Flags and date.
+        :return: imaplib-style ``(typ, data)`` with APPENDUID.
         """
         self.appended.append((folder, data, kwargs))
+        self.next_uid += 1
+        if folder in self.mails:
+            msg = MailMessage.from_bytes(data)
+            flags = kwargs.get("flag_set") or ()
+            self.mails[folder].append(FakeMsg(msg, self.next_uid, flags))
+        return "OK", [f"[APPENDUID 1 {self.next_uid}] Done".encode()]
 
 
 @pytest.fixture
@@ -289,7 +311,8 @@ def smtp(monkeypatch):
             pass
 
         def send_message(self, msg):
-            sent.append(msg)
+            # Snapshot: the server changes the message after sending.
+            sent.append(copy.deepcopy(msg))
 
     monkeypatch.setattr(server.smtplib, "SMTP", FakeSMTP)
     return sent

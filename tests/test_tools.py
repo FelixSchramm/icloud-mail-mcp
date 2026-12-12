@@ -20,6 +20,10 @@ TOOLS = {
     "delete_email",
     "move_email",
     "create_folder",
+    "create_draft",
+    "schedule_email",
+    "list_scheduled",
+    "cancel_scheduled",
 }
 
 
@@ -68,6 +72,10 @@ async def test_exactly_the_expected_tools(client):
         ("delete_email", False, True),
         ("move_email", False, False),
         ("create_folder", False, False),
+        ("create_draft", False, False),
+        ("schedule_email", False, False),
+        ("list_scheduled", True, False),
+        ("cancel_scheduled", False, False),
     ],
 )
 async def test_annotations(client, name, read_only, destructive):
@@ -83,7 +91,16 @@ async def test_annotations(client, name, read_only, destructive):
     assert ann.destructive_hint is destructive
 
 
-@pytest.mark.parametrize("name", ["send_email", "delete_email", "move_email"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "send_email",
+        "delete_email",
+        "move_email",
+        "schedule_email",
+        "cancel_scheduled",
+    ],
+)
 async def test_write_tools_ask_for_confirmation(client, name):
     """Write tools carry the confirmation hint with the owner's name.
 
@@ -300,7 +317,7 @@ async def test_create_folder_existing(client, box):
     is_error, data = await call(client, "create_folder", {"name": "archive"})
     assert not is_error
     assert data == {"ordner": "Archive", "neu_angelegt": False}
-    assert len(box.folders) == 4
+    assert len(box.folders) == 5
 
 
 @pytest.mark.parametrize("name", ["", "a/b", "Jobs.alt", "x" * 65])
@@ -311,4 +328,4 @@ async def test_create_folder_invalid(client, box, name):
     """
     is_error, _ = await call(client, "create_folder", {"name": name})
     assert is_error
-    assert len(box.folders) == 4
+    assert len(box.folders) == 5
